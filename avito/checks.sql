@@ -59,4 +59,39 @@ DO $$ BEGIN
     ASSERT (SELECT listing_id IS NULL FROM promotions);
     ASSERT NOT EXISTS (SELECT FROM favorites);
 END $$;
+
+-- AP-1 и AP-3. Номер этажа и этажность дома — разные фильтры.
+INSERT INTO categories (id,name) OVERRIDING SYSTEM VALUE VALUES (2,'Квартиры');
+INSERT INTO category_attributes (category_id,code,value_type,required,min_value) VALUES
+    (2,'area_m2','number',true,0.01), (2,'floor','integer',true,1),
+    (2,'floors_total','integer',true,1);
+SET LOCAL app.user_id = '1';
+INSERT INTO listings (owner_id,category_id,city,latitude,longitude,title,price_kopecks,attributes)
+SELECT 1,2,'Екатеринбург',56.84,60.61,'Квартира',500000000,
+       jsonb_build_object('floor',f,'floors_total',t,'area_m2',area)
+FROM (VALUES (2,10,99.5),(1,3,35.5),(2,2,52.4)) AS sample(f,t,area);
+SELECT pg_temp.must_fail($q$UPDATE listings SET status='pending',
+    attributes=attributes || '{"floors_total":"3"}' WHERE category_id=2$q$);
+SELECT pg_temp.must_fail($q$UPDATE listings SET status='pending',
+    attributes=attributes || '{"floor":2.5}' WHERE category_id=2$q$);
+SELECT pg_temp.must_fail($q$UPDATE listings SET status='pending',
+    attributes=attributes || '{"area_m2":0}' WHERE category_id=2$q$);
+SELECT pg_temp.must_fail($q$UPDATE listings SET status='pending',
+    attributes=attributes || '{"memory_gb":128}' WHERE category_id=2$q$);
+SELECT pg_temp.must_fail($q$UPDATE listings SET status='pending',
+    attributes=attributes || '{"floor":4,"floors_total":3}' WHERE category_id=2$q$);
+UPDATE listings SET status='pending' WHERE category_id=2;
+SET LOCAL app.user_id = '3';
+UPDATE listings SET status='published' WHERE category_id=2;
+DO $$ BEGIN
+    ASSERT (SELECT array_agg(n ORDER BY n, id) FROM (
+        SELECT id,numeric_attribute(attributes,'floors_total') n
+        FROM listings WHERE category_id=2 AND status='published'
+    ) s) = ARRAY[2,3,10]::numeric[];
+    ASSERT (SELECT count(*) FROM listings WHERE category_id=2 AND status='published'
+            AND numeric_attribute(attributes,'floors_total') IN (2,3)) = 2;
+    ASSERT (SELECT count(*) FROM listings WHERE category_id=2 AND status='published'
+            AND numeric_attribute(attributes,'floor')=2
+            AND numeric_attribute(attributes,'floors_total') IN (2,3)) = 1;
+END $$;
 ROLLBACK;

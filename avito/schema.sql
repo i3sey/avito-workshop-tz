@@ -19,9 +19,13 @@ CREATE TABLE categories (
 CREATE TABLE category_attributes (
     category_id integer REFERENCES categories,
     code text,
-    value_type text NOT NULL CHECK (value_type IN ('string', 'number', 'boolean')),
+    value_type text NOT NULL CHECK (value_type IN ('string', 'number', 'integer', 'boolean')),
     required boolean NOT NULL DEFAULT false,
-    PRIMARY KEY (category_id, code)
+    min_value numeric,
+    max_value numeric,
+    PRIMARY KEY (category_id, code),
+    CHECK (value_type IN ('number', 'integer') OR (min_value IS NULL AND max_value IS NULL)),
+    CHECK (min_value <= max_value)
 );
 
 CREATE TABLE listings (
@@ -110,6 +114,17 @@ CREATE TABLE listing_stats (
     contacts bigint NOT NULL DEFAULT 0 CHECK (contacts >= 0)
 );
 
+-- AP-3. Пропущенные поля и строки не участвуют в числовом поиске.
+CREATE FUNCTION numeric_attribute(attrs jsonb, code text) RETURNS numeric
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT CASE WHEN jsonb_typeof(attrs -> code) = 'number'
+                THEN (attrs -> code)::numeric END
+$$;
+
+CREATE INDEX listings_floors_total ON listings
+    (category_id, numeric_attribute(attributes, 'floors_total'), id)
+    WHERE status = 'published' AND numeric_attribute(attributes, 'floors_total') IS NOT NULL;
+
 CREATE INDEX listings_catalog ON listings (category_id, city, price_kopecks, id)
     WHERE status = 'published';
 CREATE INDEX listings_queue ON listings (status_since, id) WHERE status = 'pending';
@@ -122,6 +137,38 @@ CREATE INDEX messages_dialog ON messages (listing_id, sender_id, recipient_id, s
 CREATE INDEX reports_listing ON reports (listing_id);
 CREATE INDEX promotions_listing ON promotions (listing_id, ends_at);
 CREATE INDEX listings_archive ON listings (status_since) WHERE status = 'archived';
+
+-- AP-1. Черновик может быть неполным до отправки на проверку.
+CREATE FUNCTION validate_attributes(category integer, attrs jsonb) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    rule category_attributes%ROWTYPE;
+    n numeric;
+BEGIN
+    IF EXISTS (
+        SELECT FROM jsonb_object_keys(attrs) k
+        WHERE NOT EXISTS (SELECT FROM category_attributes
+                          WHERE category_id = category AND code = k)
+    ) THEN
+        RAISE EXCEPTION 'Неизвестный атрибут категории';
+    END IF;
+    FOR rule IN SELECT * FROM category_attributes WHERE category_id = category LOOP
+        IF NOT (attrs ? rule.code) THEN
+            IF rule.required THEN RAISE EXCEPTION 'Заполните поле %', rule.code; END IF;
+        ELSIF rule.value_type IN ('integer', 'number') THEN
+            n := numeric_attribute(attrs, rule.code);
+            IF n IS NULL OR (rule.value_type = 'integer' AND n <> trunc(n))
+               OR n < rule.min_value OR n > rule.max_value THEN
+                RAISE EXCEPTION 'Недопустимое числовое значение поля %', rule.code;
+            END IF;
+        ELSIF jsonb_typeof(attrs -> rule.code) <> rule.value_type THEN
+            RAISE EXCEPTION 'Неверный тип поля %', rule.code;
+        END IF;
+    END LOOP;
+    IF numeric_attribute(attrs, 'floor') > numeric_attribute(attrs, 'floors_total') THEN
+        RAISE EXCEPTION 'Этаж квартиры выше этажности дома';
+    END IF;
+END $$;
 
 -- Сервер задаёт app.user_id внутри транзакции после аутентификации.
 CREATE FUNCTION check_listing() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -143,15 +190,8 @@ BEGIN
                 NEW.status_since := OLD.status_since;
                 RETURN NEW;
             END IF;
-            IF NEW.status = 'pending' AND (EXISTS (
-                SELECT FROM category_attributes a WHERE a.category_id = NEW.category_id
-                AND ((a.required AND NOT (NEW.attributes ? a.code))
-                     OR jsonb_typeof(NEW.attributes -> a.code) <> a.value_type)
-            ) OR EXISTS (
-                SELECT FROM jsonb_object_keys(NEW.attributes) k WHERE NOT EXISTS (
-                    SELECT FROM category_attributes WHERE category_id = NEW.category_id AND code = k)
-            )) THEN
-                RAISE EXCEPTION 'Проверьте атрибуты категории';
+            IF NEW.status = 'pending' THEN
+                PERFORM validate_attributes(NEW.category_id, NEW.attributes);
             END IF;
             IF NEW.status NOT IN ('pending','archived') THEN
                 RAISE EXCEPTION 'Недопустимый переход из редактируемого состояния';

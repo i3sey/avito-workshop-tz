@@ -22,6 +22,8 @@ erDiagram
         text code PK
         text value_type
         boolean required
+        numeric min_value
+        numeric max_value
     }
     listings {
         bigint id PK
